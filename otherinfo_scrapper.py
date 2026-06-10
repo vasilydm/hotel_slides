@@ -15,8 +15,8 @@ otherinfo_scrapper.py
     AC (29) Stars                 — цифра
     AD (30) Meal plan             — MealConcepts[0].MealConcept
     AE (31) Beach                 — Beach.BeachProperty, Beach.MaterialOfTheBeach
-    AF (32) Restaurants           — уникальные названия ресторанов и баров через запятую
-    AG (33) Number of Restaurants — количество ресторанов и баров вместе (цифра)
+    AF (32) Restaurants           — уникальные названия à la carte ресторанов (без main) и баров
+    AG (33) Number of Restaurants — количество à la carte ресторанов и баров вместе (цифра)
     AH (34) Special features      — всё из Facilities, кроме сертификатов и флагов
     AI (35) Flag                  — если есть флаг (напр. Blue Flag) — пишем, иначе пусто
     AJ (36) / AK (37)             — служебные: URL и причина ошибки
@@ -50,6 +50,11 @@ COL_FEATURES    = 34  # AH
 COL_FLAG        = 35  # AI
 COL_ERR_URL     = 36  # AJ
 COL_ERR_REASON  = 37  # AK
+
+# Перезаписывать уже заполненные строки?
+#   True  — обрабатывать все строки заново, перезаписывая существующие данные
+#   False — пропускать строки, где колонка Name уже заполнена (не "ERROR")
+OVERWRITE = True
 
 CONCURRENCY = 8
 SAVE_EVERY  = 20   # промежуточное сохранение каждые N строк
@@ -148,13 +153,20 @@ def parse_stars(info) -> str:
     return ""
 
 
+_LOCATION_JUNK = {"unknown", "none", "null", "нет", "0", "-", "n/a"}
+
+
+def valid_location_part(v: str) -> bool:
+    return bool(v) and v.casefold() not in _LOCATION_JUNK
+
+
 def build_location(info) -> str:
-    """Населённый пункт, регион, страна — то, что есть (RU если в листе RU)."""
+    """Населённый пункт, регион, страна — только реальные значения."""
     town    = clean(dig(info, "Distance", "Town", "Value"))
     city    = clean(dig(info, "GeneralInfo", "City", "Value")) \
               or clean(dig(info, "Distance", "City", "Value"))
     country = clean(dig(info, "Header", "CountryName", "Value"))
-    parts = dedup([town, city, country])
+    parts = dedup(p for p in [town, city, country] if valid_location_part(p))
     return ", ".join(parts)
 
 
@@ -164,16 +176,28 @@ def build_beach(info) -> str:
     return ", ".join([p for p in (prop, mat) if p])
 
 
+def is_main_restaurant(name: str) -> bool:
+    low = name.casefold()
+    return "main" in low or "главн" in low
+
+
 def collect_restaurants(info) -> list:
-    """Названия ресторанов (включая à la carte) и баров."""
+    """Только à la carte рестораны (без main/главный) + бары.
+
+    Источник ресторанов — секция AlacarteRestaurants (по определению à la carte).
+    Если её нет — рестораны не считаются, остаются только бары.
+    Секция Restaurants (разбивка по приёмам пищи: главный буфет, снеки) не берётся.
+    """
     names = []
-    for it in info.get("Restaurants") or []:
-        names.append(clean(dig(it, "Restaurant", "Value")))
     for it in info.get("AlacarteRestaurants") or []:
-        names.append(clean(dig(it, "Restaurant", "Value")))
+        nm = clean(dig(it, "Restaurant", "Value"))
+        if nm and not is_main_restaurant(nm):
+            names.append(nm)
     for it in info.get("Bars") or []:
-        names.append(clean(dig(it, "Bar", "Value")))
-    return [n for n in names if n]
+        nm = clean(dig(it, "Bar", "Value"))
+        if nm and not is_main_restaurant(nm):
+            names.append(nm)
+    return names
 
 
 def is_cert_or_flag(name: str) -> bool:
@@ -356,10 +380,11 @@ async def main():
         country_id = row[COL_COUNTRY - 1].value
         if not hotel_id or not country_id:
             continue
-        cell_name = row[COL_NAME - 1].value
-        if cell_name and str(cell_name).strip() != "ERROR":
-            skipped += 1
-            continue  # уже заполнено — пропускаем
+        if not OVERWRITE:
+            cell_name = row[COL_NAME - 1].value
+            if cell_name and str(cell_name).strip() != "ERROR":
+                skipped += 1
+                continue  # уже заполнено — пропускаем
         rows_to_process.append((row[0].row, hotel_id, country_id))
 
     total = len(rows_to_process)
